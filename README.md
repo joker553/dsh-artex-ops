@@ -45,7 +45,7 @@ node install.mjs --uninstall                       # 卸载（保留数据目录
 
 > 插件代码改动需要宿主重启才生效（ESM 模块缓存）；只改配置/patch 由 `dsh-hmr` 热重组。首次安装时若宿主已在运行，一次重启即可。
 
-## 28 个工具
+## 31 个工具
 
 **循环骨架（ARTEX 本体）**
 
@@ -253,6 +253,55 @@ pt_probe action=retest id=prb-12             # 复测：still / fixed
 命中自动完成：`evidence_save` → `pt_candidate` 置 **confirmed**（带 payload+请求+响应证据段，OOB 命中带 `oobId`）→ `pt_fact_add` 记为 observed → 对应「资产 × 类型」格子标 `tested`。未命中也会把格子标 `tested`（note 写明 payload 数与 "no hit"）。
 
 支持三种注入位置：`param`（query）、`param`（body，JSON/表单，支持 `a.b` 路径）或 url/body 中 `{{INJ}}` 标记；`retest` 用原记录重放，不重复造候选。
+## 高级利用：认证差分 / 网关绕过 / 录制代理
+
+### 1) `pt_authz` —— 同一请求，多身份重放
+
+```bash
+pt_authz action=run classId=idor-bola url="http://target/api/orders?id={{ID}}" ids=[1,2] \
+  identities=[{name:owner,headers:{Authorization:"Bearer <owner>"}},{name:other,headers:{Authorization:"Bearer <other>"}}]
+pt_authz action=run url="http://target/api/admin/users" classId=bfla identities=[admin,user]
+pt_authz action=run url="…/orders?id=1" credIds=[cred-5] identities=[{name:other,headers:{…}}]
+```
+
+判据：owner（identities[0]）2xx，其他身份也 2xx 且响应相似（数字归一 + 词集合 Jaccard ≥0.6）→ 命中；`credIds` 会把 `cookie/session/token/jwt` 凭据自动拼成 `Cookie`/`Authorization: Bearer` 头。命中自动：候选 confirmed + 事实 + 矩阵格子 tested + 证据文件。
+
+### 2) `pt_bypass` —— 403/401/405/429 的网关与状态码绕过
+
+```bash
+pt_bypass action=run url="http://target/admin"
+pt_bypass action=run url="http://target/admin" groups=[path,header]
+```
+
+| 组 | 变体示例 |
+|---|---|
+| path | `/admin/`、`//admin`、`/./admin`、`/admin/.`、`/%2e/admin`、`/admin;`、`/admin;.json`、`/admin.json`、`/ADMIN`、`/admin%20`、`/admin%2f`、`/admin/..;/admin`、`\\admin` |
+| header | `X-Forwarded-For: 127.0.0.1`、`X-Real-IP`、`X-Originating-IP`、`X-Client-IP`、`X-Remote-Addr`、`X-Custom-IP-Authorization`、`X-Forwarded-Host: localhost`、`X-Host`、`X-Forwarded-Proto: https`、`Forwarded: …`、`Referer` |
+| override | 请求 `/` 并带 `X-Original-URL` / `X-Rewrite-URL` / `X-Original-URI` / `X-Forwarded-Prefix` |
+| method | GET/POST/PUT/PATCH/DELETE/HEAD/OPTIONS 轮换、`X-HTTP-Method-Override`、`X-Method-Override` |
+
+路径变体用 `node:http` 的原始 `path` 发出（不经 URL 规范化）；命中判据：拦截码变 2xx/3xx，或同码但响应体差异大（sim<0.4 且更大）。命中 → confirmed 候选 + 事实 + 格子 tested（path→forced-browsing，header→auth-bypass，method/override→method-tampering）。
+
+### 3) `pt_probe` 的 WAF 自适应绕过
+
+`pt_probe run` 首轮若收到 403/406/429/503 或 WAF 拦截页（Cloudflare / ModSecurity / 安全狗 / Access Denied…），自动用**全字符百分号编码、双重编码 + `bypassVariants`（case/comment/hex/tab…）** 重发同一 oracle；命中标签形如 `error-single-quote~double-percent-encode`，同时更新目标防护画像（`pt_defense`）的 waf/签名/有效绕过。可用 `bypass=false` 关闭。
+
+### 4) `pt_record` —— 录制代理 + DSH 浏览器流量
+
+```bash
+pt_record action=start port=18090 upstream=http://127.0.0.1:18200   # reverse 模式；不给 upstream 则是 forward 代理
+curl -x http://127.0.0.1:18090 http://target/…                     # forward 代理模式
+pt_record action=list
+pt_record action=ingest entries=[…]   # DSH 浏览器 browser_network_request 的输出直接喂进来
+pt_record action=import               # → 资产 + Cookie/Authorization 存凭据
+pt_record action=har                  # → <dataDir>/traffic.har
+pt_record action=stop
+```
+
+- 录制文件：`<dataDir>/traffic.ndjson`（不提交，body ≤64KB）；
+- **HTTPS**：forward 代理只记 CONNECT 隧道（无自签 CA，不解密）；TLS 内容走 **DSH 浏览器 `browser_network_request` → ingest** 或浏览器导出 HAR → `pt_recon action=import`；
+- `pt_recon action=import` 的 HAR 导入现在会把 `Cookie` / `Authorization: Bearer|Basic` / `x-api-key` 自动存进凭据库（`saveAuth` 默认 true），可直接用于 `pt_authz` 的 `credIds`。
+
 ## 业务逻辑洞：不变量驱动（而不是 payload 驱动）
 
 注入类靠"发个畸形输入看反应"，逻辑洞靠"这条业务规则能不能被违反"。所以这一层是**清单 + 建模 + 变异**：
@@ -337,7 +386,7 @@ pt_mission prove evidence="…" && pt_mission report
 ## 自测
 
 ```bash
-node test/selftest.mjs        # 123 项：schema 校验、真实回连、链断言拒绝、意图生命周期、prove 门槛、CLI、MCP 握手、多 worker 过程交换、阶段机
+node test/selftest.mjs        # 132 项：schema 校验、真实回连、链断言拒绝、意图生命周期、prove 门槛、CLI、MCP 握手、多 worker 过程交换、阶段机
 node test/install-check.mjs   # 安装位：patch/manifest/解析/apply 25 工具 + CLI 从安装目录可执行
 node test/hot-reload.mjs      # 宿主外壳：catalog 注册、调用往返、lib 改动后重启子进程并重注册
 node test/hot-reload-stability.mjs  # 连续改动 lib/：始终只剩 1 个实现子进程、卸载后无孤儿
@@ -345,7 +394,7 @@ node test/hot-reload-stability.mjs  # 连续改动 lib/：始终只剩 1 个实�
 
 ## 边界
 
-- **唯一会出站的是 `pt_recon`**（只访问你给的 URL 与它同源的 JS），其余工具零出站。
+- **会出站的是** `pt_recon`（页面 + 同源脚本 + sourcemap）、`pt_probe`（你给的 URL 与注入口）、`pt_authz`（多身份重放）、`pt_bypass`（变体重放）、`pt_record`（反代/导入）；其余工具零出站。
 - 回连监听默认只绑 `127.0.0.1`；公网可达性、域名解析、端口映射由使用者自行配置。
 - 插件不做提权/横向的实际动作，只提供状态机、payload 构造、证据链与覆盖核算。
 - 使用范围、授权与合规由使用者负责。

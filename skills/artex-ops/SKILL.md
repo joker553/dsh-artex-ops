@@ -308,6 +308,22 @@ pt_probe action=retest id=prb-12
 - 注入位：`param`（query）、`param`（body JSON/表单，支持 `a.b`）、或 url/body 里的 `{{INJ}}` 标记；
 - 判定保守：时间和 OOB 优先（延时需 ≥2.2s 且基线 <1.2s），时间命中会用同一请求复测确认；
 - retest 重放原记录并回报 still / fixed，不重复造候选。
+## 3.15 认证差分 / 网关绕过 / 录制代理
+
+```bash
+pt_authz action=run classId=idor-bola url="http://target/api/orders?id={{ID}}" ids=[1,2] \
+  identities=[{name:owner,headers:{…}},{name:other,headers:{…}}]      # 或 credIds=[cred-5]
+pt_bypass action=run url="http://target/admin" groups=[path,header,override,method]
+pt_record action=start port=18090 upstream=http://target
+pt_record action=ingest entries=[…]    # DSH 浏览器 network_request 输出
+pt_record action=import                 # → 资产 + 凭据
+```
+
+- `pt_authz`：owner 与其他身份都 2xx 且响应相似 → 越权（IDOR/BFLA/租户隔离）；命中即 confirmed 候选 + 格子 tested；
+- `pt_bypass`：基线 401/403/405/429 时跑 27 类网关/状态码绕过变体；命中 → 候选 + 格子 tested；
+- `pt_probe` 首轮被 WAF 拦（403/406/429/503 或拦截页）会自动用编码变体重发，命中标签带 `~transform`；
+- `pt_record`：HTTP 录制代理 + DSH 浏览器 `network_request` ingest + HAR/资产/凭据导入；HTTPS 只记 CONNECT（无 CA）。
+
 ## 4. 串行链：用断言钉住依赖
 
 真攻击链有前后依赖，别并行下发：

@@ -106,8 +106,8 @@ async function main() {
 
   console.log(`\n[1] 挂载与工具面 (plugin=${pluginName}, inject=${inject.join(',')})`)
   const registry = collectRegistry(ctx)
-  assert.equal(registry.size, 28, `expected 17 tools, got ${registry.size}: ${[...registry.keys()].join(',')}`)
-  ok('注册 28 个工具', [...registry.keys()].join(', '))
+  assert.equal(registry.size, 31, `expected 17 tools, got ${registry.size}: ${[...registry.keys()].join(',')}`)
+  ok('注册 31 个工具', [...registry.keys()].join(', '))
   assert.equal(ctx.__sections.length, 1, 'one prompt section registered')
   assert.equal(ctx.__sections[0].name, 'tool:artex-ops')
   ok('注入系统提示段', ctx.__sections[0].name)
@@ -426,14 +426,14 @@ async function main() {
 
   const cliTools = spawnSync(process.execPath, [cli, 'tools', '--data', cliDir], { encoding: 'utf8' })
   assert.equal(cliTools.status, 0)
-  assert.equal(JSON.parse(cliTools.stdout).length, 28)
-  ok('CLI tools 列出 28 个工具')
+  assert.equal(JSON.parse(cliTools.stdout).length, 31)
+  ok('CLI tools 列出 31 个工具')
 
   const mcpDir = makeDataDir()
   const mcp = path.join(path.dirname(cli), 'artex-ops-mcp.mjs')
   const mcpResponses = await runMcp(mcp, mcpDir)
   assert.equal(mcpResponses.initialize.protocolVersion, '2025-06-18')
-  assert.equal(mcpResponses.list.tools.length, 28)
+  assert.equal(mcpResponses.list.tools.length, 31)
   assert.ok(mcpResponses.call.content[0].text.includes('decision'))
   ok('MCP stdio 握手 + tools/list + tools/call', mcpResponses.call.content[0].text.split('\n')[0])
 
@@ -1404,6 +1404,155 @@ async function main() {
     await new Promise((resolve) => p24Server.close(resolve))
     try {
       fs.rmSync(p24dir, { recursive: true, force: true })
+    } catch {}
+  }
+
+  console.log('\n[25] 认证差分 + 网关/状态码绕过 + WAF 自适应 + 录制代理')
+  const s25Server = http.createServer((req, res) => {
+    const url = new URL(req.url ?? '/', 'http://127.0.0.1')
+    const auth = String(req.headers.authorization ?? '')
+    const send = (status, obj) => {
+      res.writeHead(status, { 'content-type': 'application/json' })
+      res.end(typeof obj === 'string' ? obj : JSON.stringify(obj))
+    }
+    if (url.pathname === '/api/orders') {
+      const id = url.searchParams.get('id') ?? '0'
+      if (auth === 'Bearer owner' || auth === 'Bearer other') return send(200, { id: Number(id), owner: 'owner', amount: 100 })
+      return send(401, { error: 'auth required' })
+    }
+    if (url.pathname === '/api/admin/users') {
+      if (auth === 'Bearer admin') return send(200, { users: ['alice', 'bob'] })
+      if (auth === 'Bearer user') return send(403, { error: 'forbidden' })
+      return send(401, { error: 'auth required' })
+    }
+    if (url.pathname === '/admin/' || (url.pathname === '/admin' && req.headers['x-forwarded-for'] === '127.0.0.1')) {
+      res.writeHead(200, { 'content-type': 'text/html' })
+      res.end('<html><body>admin panel</body></html>')
+      return
+    }
+    if (url.pathname === '/admin') return send(403, { error: 'forbidden' })
+    if (url.pathname === '/forbidden') return send(403, { error: 'always forbidden' })
+    if (url.pathname === '/waf-sqli') {
+      const raw = url.searchParams.get('q') ?? ''
+      if (raw.includes("'")) {
+        res.writeHead(403, { 'content-type': 'text/html' })
+        res.end('<html><body>Oops! Access Denied</body></html>')
+        return
+      }
+      let value = raw
+      try {
+        value = decodeURIComponent(raw)
+      } catch {}
+      if (value.includes("'")) return send(500, { error: `SQL syntax error near '${value}'` })
+      return send(200, { ok: true })
+    }
+    send(404, { error: 'nope' })
+  })
+  const s25Port = await new Promise((resolve) => s25Server.listen(0, '127.0.0.1', () => resolve(s25Server.address().port)))
+  const s25Base = `http://127.0.0.1:${s25Port}`
+  const s25Dir = makeDataDir()
+  const s25 = createEngine({ dataDir: s25Dir, oob: { port: 0 } })
+  try {
+    await s25.call('pt_mission', { action: 'start', goal: 'authz/bypass/record 验证', scope: [s25Base] })
+
+    const idor = await s25.call('pt_authz', {
+      action: 'run',
+      classId: 'idor-bola',
+      url: `${s25Base}/api/orders?id={{ID}}`,
+      ids: [1, 2],
+      identities: [
+        { name: 'owner', headers: { Authorization: 'Bearer owner' } },
+        { name: 'other', headers: { Authorization: 'Bearer other' } },
+        { name: 'anon', headers: {} },
+      ],
+    })
+    assert.equal(idor.flags.length, 2, `expected 2 idor flags, got ${idor.flags.length}`)
+    assert.equal(idor.candidateIds.length, 2)
+    assert.ok(idor.flags.every((flag) => flag.identity === 'other' && flag.similarity >= 0.99))
+    ok('pt_authz：跨身份读取同一资源被标出（2 个 id，anon 401 不算）', idor.flags.map((f) => f.request).join(','))
+
+    const bfla = await s25.call('pt_authz', {
+      action: 'run',
+      classId: 'bfla',
+      url: `${s25Base}/api/admin/users`,
+      identities: [
+        { name: 'admin', headers: { Authorization: 'Bearer admin' } },
+        { name: 'user', headers: { Authorization: 'Bearer user' } },
+      ],
+    })
+    assert.equal(bfla.flags.length, 0)
+    ok('pt_authz：权限区分正常时无差分（user 403）')
+
+    const cred = await s25.call('pt_cred', { action: 'add', host: `127.0.0.1:${s25Port}`, kind: 'token', username: 'owner', secret: 'owner' })
+    const viaCred = await s25.call('pt_authz', {
+      action: 'run',
+      url: `${s25Base}/api/orders?id=1`,
+      credIds: [cred.credential.id],
+      identities: [{ name: 'other', headers: { Authorization: 'Bearer other' } }],
+    })
+    assert.equal(viaCred.identities[0], 'other')
+    assert.equal(viaCred.identities[1], `cred:${cred.credential.id}`)
+    assert.equal(viaCred.flags.length, 1)
+    assert.equal(viaCred.flags[0].identity, `cred:${cred.credential.id}`)
+    ok('pt_authz：credIds 自动拼 Authorization 头并作为被检身份参与差分')
+
+    const bypass = await s25.call('pt_bypass', { action: 'run', url: `${s25Base}/admin` })
+    assert.ok(bypass.hitCount >= 2, `expected >=2 bypass hits, got ${bypass.hitCount}`)
+    assert.ok(bypass.hits.some((hit) => hit.group === 'path'))
+    assert.ok(bypass.hits.some((hit) => hit.group === 'header' && hit.label === 'x-forwarded-for'))
+    assert.ok(bypass.candidateIds.length >= 2)
+    ok('pt_bypass：路径变体（尾斜杠）与 X-Forwarded-For 绕过 403', bypass.hits.map((h) => `${h.group}:${h.label}`).join(','))
+
+    const noBypass = await s25.call('pt_bypass', { action: 'run', url: `${s25Base}/forbidden`, groups: ['path', 'header'] })
+    assert.equal(noBypass.hitCount, 0)
+    assert.equal(noBypass.candidateIds.length, 0)
+    ok('pt_bypass：硬 403 端点无绕过（不造假）', `variants=${noBypass.variants.length}`)
+
+    const waf = await s25.call('pt_probe', { action: 'run', classId: 'sqli', url: `${s25Base}/waf-sqli`, param: 'q' })
+    assert.equal(waf.verdict, 'hit')
+    assert.ok(waf.hits.some((hit) => String(hit.label).includes('percent-encode')), `expected bypass hit, got ${waf.hits.map((h) => h.label).join(',')}`)
+    assert.equal(waf.bypass.detected, true)
+    assert.ok(waf.bypass.hits >= 1)
+    ok('WAF 自适应：首轮 403 拦截 → 编码变体重发命中', waf.bypass.transforms.join(','))
+
+    const rec = await s25.call('pt_record', { action: 'start', port: 0, upstream: s25Base })
+    assert.equal(rec.info.running, true)
+    await fetch(`${rec.info.url}/api/orders?id=7`, { headers: { Authorization: 'Bearer owner' } })
+    const listed = await s25.call('pt_record', { action: 'list' })
+    assert.ok(listed.entries.length >= 1)
+    assert.equal(listed.entries[0].method, 'GET')
+    ok('pt_record：reverse 代理录制请求/响应', `${listed.entries.length} 条`)
+
+    const ingested = await s25.call('pt_record', {
+      action: 'ingest',
+      entries: [
+        {
+          method: 'POST',
+          url: `${s25Base}/api/orders?id=9`,
+          requestHeaders: { 'content-type': 'application/json', cookie: 'sid=abc123', authorization: 'Bearer owner' },
+          requestBody: JSON.stringify({ price: 1 }),
+          status: 200,
+          responseHeaders: { 'content-type': 'application/json' },
+          responseBody: '{"ok":true}',
+        },
+      ],
+    })
+    assert.equal(ingested.ingested, 1)
+    ok('pt_record：ingest 接收 DSH 浏览器 network_request 样式的条目')
+
+    const imported = await s25.call('pt_record', { action: 'import' })
+    assert.ok(imported.saved.endpoints >= 0)
+    assert.ok(imported.saved.creds >= 1, 'cookie/authorization should land in cred store')
+    const har = await s25.call('pt_record', { action: 'har' })
+    assert.ok(har.entries >= 2)
+    const stopped = await s25.call('pt_record', { action: 'stop' })
+    assert.equal(stopped.info.running, false)
+    ok('pt_record：import 落资产 + 凭据入库 + HAR 导出 + stop', `creds=${imported.saved.creds} har=${har.entries}`)
+  } finally {
+    await s25.close()
+    await new Promise((resolve) => s25Server.close(resolve))
+    try {
+      fs.rmSync(s25Dir, { recursive: true, force: true })
     } catch {}
   }
 
