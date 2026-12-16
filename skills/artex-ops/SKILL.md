@@ -292,6 +292,22 @@ pt_recon action=import file=target.har       # 浏览器导出 HAR：登录后�
 - sourcemap：命中 `sourceMappingURL` 就拉 `.map`，把 `sourcesContent` 当源码再挖一遍；
 - HAR：path 去重 + method 归并 + query/body 字段变参数 + 鉴权头记 hint；
 - 都不执行 JS：真运行时（XHR、WS、GraphQL）只能靠浏览器 + HAR 补。
+## 3.14 主动探针：pt_probe（确定性 oracle）
+
+有了可注入参数不要只凭手猜 payload——直接用探针引擎，它做 baseline 对比并写回证据：
+
+```bash
+pt_probe action=classes
+pt_probe action=run classId=sqli url="http://target/search" param=q
+pt_probe action=run classId=ssrf url="http://target/fetch" param=url oob=true
+pt_probe action=retest id=prb-12
+```
+
+- 13 类：sqli / xss-reflected / ssti / cmdi / ssrf / xxe / path-traversal / lfi / open-redirect / cors-misconfig / security-headers / cookie-flags / verbose-error；
+- 命中自动：证据落盘 + confirmed 候选（带证据段/OOB id）+ observed 事实 + 矩阵格子 tested；未命中同样标 tested；
+- 注入位：`param`（query）、`param`（body JSON/表单，支持 `a.b`）、或 url/body 里的 `{{INJ}}` 标记；
+- 判定保守：时间和 OOB 优先（延时需 ≥2.2s 且基线 <1.2s），时间命中会用同一请求复测确认；
+- retest 重放原记录并回报 still / fixed，不重复造候选。
 ## 4. 串行链：用断言钉住依赖
 
 真攻击链有前后依赖，别并行下发：

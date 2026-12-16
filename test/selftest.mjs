@@ -106,8 +106,8 @@ async function main() {
 
   console.log(`\n[1] 挂载与工具面 (plugin=${pluginName}, inject=${inject.join(',')})`)
   const registry = collectRegistry(ctx)
-  assert.equal(registry.size, 27, `expected 17 tools, got ${registry.size}: ${[...registry.keys()].join(',')}`)
-  ok('注册 27 个工具', [...registry.keys()].join(', '))
+  assert.equal(registry.size, 28, `expected 17 tools, got ${registry.size}: ${[...registry.keys()].join(',')}`)
+  ok('注册 28 个工具', [...registry.keys()].join(', '))
   assert.equal(ctx.__sections.length, 1, 'one prompt section registered')
   assert.equal(ctx.__sections[0].name, 'tool:artex-ops')
   ok('注入系统提示段', ctx.__sections[0].name)
@@ -426,14 +426,14 @@ async function main() {
 
   const cliTools = spawnSync(process.execPath, [cli, 'tools', '--data', cliDir], { encoding: 'utf8' })
   assert.equal(cliTools.status, 0)
-  assert.equal(JSON.parse(cliTools.stdout).length, 27)
-  ok('CLI tools 列出 27 个工具')
+  assert.equal(JSON.parse(cliTools.stdout).length, 28)
+  ok('CLI tools 列出 28 个工具')
 
   const mcpDir = makeDataDir()
   const mcp = path.join(path.dirname(cli), 'artex-ops-mcp.mjs')
   const mcpResponses = await runMcp(mcp, mcpDir)
   assert.equal(mcpResponses.initialize.protocolVersion, '2025-06-18')
-  assert.equal(mcpResponses.list.tools.length, 27)
+  assert.equal(mcpResponses.list.tools.length, 28)
   assert.ok(mcpResponses.call.content[0].text.includes('decision'))
   ok('MCP stdio 握手 + tools/list + tools/call', mcpResponses.call.content[0].text.split('\n')[0])
 
@@ -1250,6 +1250,160 @@ async function main() {
     await new Promise((resolve) => spaServer.close(resolve))
     try {
       fs.rmSync(rdir, { recursive: true, force: true })
+    } catch {}
+  }
+
+  console.log('\n[24] 主动漏洞探针（确定性 oracle 引擎）')
+  const p24Server = http.createServer(async (req, res) => {
+    const url = new URL(req.url ?? '/', 'http://127.0.0.1')
+    const q = (name) => url.searchParams.get(name) ?? ''
+    const html = (body) => {
+      res.writeHead(200, { 'content-type': 'text/html' })
+      res.end(`<html><body>${body}</body></html>`)
+    }
+    if (url.pathname === '/sqli') {
+      const value = q('q')
+      if (value.includes("'")) {
+        res.writeHead(500, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ error: `SQL syntax error near '${value}'` }))
+      } else {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end('{"ok":true}')
+      }
+      return
+    }
+    if (url.pathname === '/xss') return html(`Results for ${q('q')}`)
+    if (url.pathname === '/ssti') {
+      const evaluated = q('name')
+        .replace(/\{\{\s*(\d+)\s*\*\s*(\d+)\s*\}\}/g, (_, a, b) => String(Number(a) * Number(b)))
+        .replace(/\$\{\s*(\d+)\s*\*\s*(\d+)\s*\}/g, (_, a, b) => String(Number(a) * Number(b)))
+        .replace(/<%=\s*(\d+)\s*\*\s*(\d+)\s*%>/g, (_, a, b) => String(Number(a) * Number(b)))
+        .replace(/\*\{\s*(\d+)\s*\*\s*(\d+)\s*\}/g, (_, a, b) => String(Number(a) * Number(b)))
+        .replace(/#\{\s*(\d+)\s*\*\s*(\d+)\s*\}/g, (_, a, b) => String(Number(a) * Number(b)))
+      res.writeHead(200, { 'content-type': 'text/plain' })
+      res.end(`hello ${evaluated}`)
+      return
+    }
+    if (url.pathname === '/redirect') {
+      const next = q('next')
+      if (next.startsWith('//') || next.startsWith('http')) {
+        res.writeHead(302, { location: next })
+        res.end()
+        return
+      }
+    }
+    if (url.pathname === '/cors') {
+      res.writeHead(200, { 'content-type': 'application/json', 'access-control-allow-origin': req.headers.origin ?? '*', 'access-control-allow-credentials': 'true' })
+      res.end('{"ok":true}')
+      return
+    }
+    if (url.pathname === '/file') {
+      const file = q('f')
+      if (file.includes('etc/passwd') || file.includes('win.ini')) {
+        res.writeHead(200, { 'content-type': 'text/plain' })
+        res.end('root:x:0:0:root:/root:/bin/bash\ndaemon:x:1:1:daemon:/usr/sbin:/usr/sbin/nologin\n')
+        return
+      }
+      res.writeHead(200, { 'content-type': 'text/plain' })
+      res.end('nope')
+      return
+    }
+    if (url.pathname === '/proxy') {
+      const target = q('url')
+      try {
+        await fetch(target, { signal: AbortSignal.timeout(2000) })
+      } catch {}
+      res.writeHead(200, { 'content-type': 'text/plain' })
+      res.end('proxied')
+      return
+    }
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.end(JSON.stringify({ ok: true, q: q('q') }))
+  })
+  const p24Port = await new Promise((resolve) => p24Server.listen(0, '127.0.0.1', () => resolve(p24Server.address().port)))
+  const p24base = `http://127.0.0.1:${p24Port}`
+  const p24dir = makeDataDir()
+  const p24engine = createEngine({ dataDir: p24dir, oob: { port: 0 } })
+  try {
+    await p24engine.call('pt_mission', { action: 'start', goal: '探针验证', scope: [p24base] })
+    const probeClasses = await p24engine.call('pt_probe', { action: 'classes' })
+    assert.equal(probeClasses.classes.length, 13)
+    assert.ok(probeClasses.classes.some((row) => row.classId === 'sqli' && row.kind === 'active'))
+    ok('探针类别清单', probeClasses.classes.map((row) => row.classId).join(', ').slice(0, 80))
+
+    const sqliProbe = await p24engine.call('pt_probe', { action: 'run', classId: 'sqli', url: `${p24base}/sqli`, param: 'q' })
+    assert.equal(sqliProbe.verdict, 'hit')
+    assert.ok(sqliProbe.hits.some((hit) => hit.oracle === 'sql-error' && hit.label === 'error-single-quote'))
+    assert.ok(sqliProbe.candidateId.startsWith('cand-'))
+    assert.ok(sqliProbe.evidenceId.startsWith('ev-'))
+    ok('sqli：报错 oracle 命中 → confirmed 候选 + 证据 + 探针记录', `oracle=${sqliProbe.hits[0].oracle} cand=${sqliProbe.candidateId}`)
+
+    const confirmedList = await p24engine.call('pt_candidate', { action: 'list', state: 'confirmed' })
+    assert.ok(confirmedList.candidates.some((row) => row.id === sqliProbe.candidateId))
+    const testedCells = await p24engine.call('pt_coverage', { action: 'matrix', state: 'tested', limit: 50 })
+    assert.ok(testedCells.cells.some((cell) => cell.classId === 'sqli' && cell.note.includes('pt_probe')))
+    ok('命中自动：候选 confirmed + 覆盖格 tested + 事实登记', 'sqli@asset')
+
+    const xssProbe = await p24engine.call('pt_probe', { action: 'run', classId: 'xss-reflected', url: `${p24base}/xss`, param: 'q' })
+    assert.equal(xssProbe.verdict, 'hit')
+    assert.ok(xssProbe.hits.some((hit) => hit.oracle === 'reflect-html'))
+    ok('xss-reflected：未编码反射命中', `${xssProbe.hits.length} 条 payload 反射`)
+
+    const sstiProbe = await p24engine.call('pt_probe', { action: 'run', classId: 'ssti', url: `${p24base}/ssti`, param: 'name' })
+    assert.equal(sstiProbe.verdict, 'hit')
+    assert.ok(sstiProbe.hits.some((hit) => hit.oracle === 'math'))
+    ok('ssti：算术求值 oracle 命中', sstiProbe.hits.map((hit) => hit.label).join(','))
+
+    const redirectProbe = await p24engine.call('pt_probe', { action: 'run', classId: 'open-redirect', url: `${p24base}/redirect`, param: 'next' })
+    assert.equal(redirectProbe.verdict, 'hit')
+    assert.ok(redirectProbe.hits.some((hit) => hit.oracle === 'redirect'))
+    ok('open-redirect：3xx Location 外域命中', redirectProbe.hits.length)
+
+    const corsProbe = await p24engine.call('pt_probe', { action: 'run', classId: 'cors-misconfig', url: `${p24base}/cors` })
+    assert.equal(corsProbe.verdict, 'hit')
+    assert.ok(corsProbe.hits.some((hit) => hit.oracle === 'cors'))
+    ok('cors-misconfig：任意 Origin 回显命中', 'ACAO reflect')
+
+    const travProbe = await p24engine.call('pt_probe', { action: 'run', classId: 'path-traversal', url: `${p24base}/file`, param: 'f' })
+    assert.equal(travProbe.verdict, 'hit')
+    assert.ok(travProbe.hits.some((hit) => hit.oracle === 'file-read'))
+    ok('path-traversal：passwd 文件签名命中', `${travProbe.hits.length} 条 payload`)
+
+    const cleanProbe = await p24engine.call('pt_probe', { action: 'run', classId: 'sqli', url: `${p24base}/clean`, param: 'q' })
+    assert.equal(cleanProbe.verdict, 'miss')
+    assert.ok(cleanProbe.sent >= 6, `expected multiple payloads, got ${cleanProbe.sent}`)
+    ok('无漏洞端点：全部 payload 未命中（保守判定）', `sent=${cleanProbe.sent}`)
+
+    const beforeRetest = (await p24engine.call('pt_candidate', { action: 'list', limit: 100 })).candidates.length
+    const retest = await p24engine.call('pt_probe', { action: 'retest', id: sqliProbe.probeId })
+    assert.equal(retest.retest.outcome, 'still')
+    const afterRetest = (await p24engine.call('pt_candidate', { action: 'list', limit: 100 })).candidates.length
+    assert.equal(afterRetest, beforeRetest, 'retest must not duplicate candidates')
+    ok('retest：仍可复现（still）且不重复造候选', `candidates=${afterRetest}`)
+
+    const ssrfProbe = await p24engine.call('pt_probe', {
+      action: 'run',
+      classId: 'ssrf',
+      url: `${p24base}/proxy`,
+      param: 'url',
+      oob: true,
+      waitMs: 900,
+    })
+    assert.equal(ssrfProbe.verdict, 'hit')
+    assert.ok(ssrfProbe.hits.some((hit) => hit.oracle === 'oob'))
+    assert.ok(ssrfProbe.oobId.startsWith('oob-'))
+    const ssrfCand = (await p24engine.call('pt_candidate', { action: 'list', state: 'confirmed', limit: 100 })).candidates.find((row) => row.id === ssrfProbe.candidateId)
+    assert.ok(ssrfCand?.oobId === ssrfProbe.oobId, 'candidate should carry the oobId of the callback point')
+    ok('ssrf：带外回连命中 → confirmed 候选绑定 oobId', `oob=${ssrfProbe.oobId} hits=${ssrfProbe.hits.length}`)
+
+    const probeList = await p24engine.call('pt_probe', { action: 'list', limit: 20 })
+    assert.ok(probeList.probes.length >= 8)
+    ok('action=list 历史可查', `${probeList.probes.length} 条`)
+  } finally {
+    await p24engine.close()
+    await new Promise((resolve) => p24Server.close(resolve))
+    try {
+      fs.rmSync(p24dir, { recursive: true, force: true })
     } catch {}
   }
 

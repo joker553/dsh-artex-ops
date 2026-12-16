@@ -45,7 +45,7 @@ node install.mjs --uninstall                       # 卸载（保留数据目录
 
 > 插件代码改动需要宿主重启才生效（ESM 模块缓存）；只改配置/patch 由 `dsh-hmr` 热重组。首次安装时若宿主已在运行，一次重启即可。
 
-## 27 个工具
+## 28 个工具
 
 **循环骨架（ARTEX 本体）**
 
@@ -222,6 +222,37 @@ pt_mission action=prove        # 收尾时再写一次，回传 artifacts 路径
 
 `state.json` 损坏时改名为 `.corrupt-<ts>` 后重建，不会静默丢库。
 
+## 主动漏洞探针：`pt_probe`（确定性 oracle 引擎）
+
+不是"让模型猜 payload"，而是把常见的可判定漏洞做成**基线对比 + 判据**，一次调用自动发完并把结果写回状态：
+
+```bash
+pt_probe action=classes                     # 13 类可测：sqli / xss-reflected / ssti / cmdi / ssrf / xxe /
+                                            # path-traversal / lfi / open-redirect / cors-misconfig /
+                                            # security-headers / cookie-flags / verbose-error
+pt_probe action=run classId=sqli url="http://target/api/search" param=q
+pt_probe action=run classId=ssrf url="http://target/api/fetch" param=url oob=true
+pt_probe action=run classId=cmdi url="http://target/api/ping" param=host     # 时间 / 带外 双 oracle
+pt_probe action=retest id=prb-12             # 复测：still / fixed
+```
+
+判定逻辑（保守，宁可漏报也不造假）：
+
+| 类别 | oracle | 判据 |
+|---|---|---|
+| sqli | 报错 / 布尔对 / 延时 | SQL 错误签名；true/false 两响应对基线归一化比对；≥2.2s 延时且基线 <1.2s |
+| xss-reflected | reflect | payload 未编码地出现在 HTML 响应里 |
+| ssti | math | 随机 a×b 的计算结果出现在响应中（基线里没有） |
+| cmdi | 延时 / OOB | sleep 延时或带外回连（`oobId` 绑定到候选） |
+| ssrf / xxe | OOB | 带外探测点收到回连 |
+| path-traversal / lfi | file-read | 响应命中 `/etc/passwd` / `win.ini` 签名 |
+| open-redirect | redirect | 3xx Location 指向外域 |
+| cors-misconfig | cors | 任意 `Origin: https://evil.example` 被回显进 ACAO |
+| security-headers / cookie-flags / verbose-error | passive | 缺失头 / Cookie 无 HttpOnly·Secure·SameSite / 栈信息泄露 |
+
+命中自动完成：`evidence_save` → `pt_candidate` 置 **confirmed**（带 payload+请求+响应证据段，OOB 命中带 `oobId`）→ `pt_fact_add` 记为 observed → 对应「资产 × 类型」格子标 `tested`。未命中也会把格子标 `tested`（note 写明 payload 数与 "no hit"）。
+
+支持三种注入位置：`param`（query）、`param`（body，JSON/表单，支持 `a.b` 路径）或 url/body 中 `{{INJ}}` 标记；`retest` 用原记录重放，不重复造候选。
 ## 业务逻辑洞：不变量驱动（而不是 payload 驱动）
 
 注入类靠"发个畸形输入看反应"，逻辑洞靠"这条业务规则能不能被违反"。所以这一层是**清单 + 建模 + 变异**：
@@ -306,7 +337,7 @@ pt_mission prove evidence="…" && pt_mission report
 ## 自测
 
 ```bash
-node test/selftest.mjs        # 111 项：schema 校验、真实回连、链断言拒绝、意图生命周期、prove 门槛、CLI、MCP 握手、多 worker 过程交换、阶段机
+node test/selftest.mjs        # 123 项：schema 校验、真实回连、链断言拒绝、意图生命周期、prove 门槛、CLI、MCP 握手、多 worker 过程交换、阶段机
 node test/install-check.mjs   # 安装位：patch/manifest/解析/apply 25 工具 + CLI 从安装目录可执行
 node test/hot-reload.mjs      # 宿主外壳：catalog 注册、调用往返、lib 改动后重启子进程并重注册
 node test/hot-reload-stability.mjs  # 连续改动 lib/：始终只剩 1 个实现子进程、卸载后无孤儿
